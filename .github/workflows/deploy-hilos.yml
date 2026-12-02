@@ -1,0 +1,86 @@
+name: Deploy Hilos
+
+# Despliega iv4n89/Hilos en /srv/projects/hilos (proyecto gestionado por Nexus)
+# usando la misma clave SSH que el despliegue de Nexus. Manual.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Rama o tag de Hilos"
+        default: main
+
+concurrency:
+  group: deploy-hilos
+  cancel-in-progress: false
+
+env:
+  NEXUS_SSH_HOST: 161.97.116.30
+  NEXUS_SSH_USER: root
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      - name: Preparar clave SSH
+        env:
+          NEXUS_SSH_PRIVATE_KEY: ${{ secrets.NEXUS_SSH_PRIVATE_KEY }}
+        run: |
+          install -m 600 /dev/null "${RUNNER_TEMP}/key"
+          printf '%s\n' "${NEXUS_SSH_PRIVATE_KEY}" > "${RUNNER_TEMP}/key"
+
+      - name: Desplegar Hilos
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          ssh -i "${RUNNER_TEMP}/key" -o IdentitiesOnly=yes -o UserKnownHostsFile=deployment/known_hosts \
+            "${NEXUS_SSH_USER}@${NEXUS_SSH_HOST}" "REF='${REF}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          DIR=/srv/projects/hilos
+          if [ -d "$DIR/.git" ]; then
+            git -C "$DIR" fetch --prune origin
+            git -C "$DIR" checkout --force "$REF"
+            git -C "$DIR" reset --hard "origin/$REF" 2>/dev/null || git -C "$DIR" reset --hard "$REF"
+          else
+            git clone --branch "$REF" https://github.com/iv4n89/Hilos.git "$DIR"
+          fi
+          git -C "$DIR" log -1 --format='Hilos @ %h %s'
+          cd "$DIR"
+          ./deploy.sh
+          echo "=== health (172.17.0.1:18090) ==="
+          curl -fsS --max-time 10 http://172.17.0.1:18090/api/health && echo
+          REMOTE
+
+      - name: Diagnóstico Caddy / Nexus (solo lectura)
+        if: always()
+        run: |
+          ssh -i "${RUNNER_TEMP}/key" -o IdentitiesOnly=yes -o UserKnownHostsFile=deployment/known_hosts \
+            "${NEXUS_SSH_USER}@${NEXUS_SSH_HOST}" 'bash -s' <<'REMOTE' || true
+          echo "=== contenedores caddy ==="
+          docker ps -a --filter name=caddy --format '{{.Names}} | {{.Status}} | {{.Image}} | dir={{.Label "com.docker.compose.project.working_dir"}} | files={{.Label "com.docker.compose.project.config_files"}}'
+          for C in $(docker ps --filter name=caddy --format '{{.Names}}'); do
+            echo "=== $C: montajes ==="
+            docker inspect "$C" --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}'
+            echo "=== $C: Caddyfile (imports y sitios) ==="
+            docker exec "$C" sh -c 'grep -rnE "^\s*import|^[a-z0-9.*-]+\.[a-z]+(:[0-9]+)?\s*(,|\{)" /etc/caddy 2>/dev/null' || true
+            echo "=== $C: errores 48h ==="
+            docker logs --since 48h "$C" 2>&1 | grep -iE '"level":"(error|warn)"' | tail -12 | cut -c1-300 || true
+            echo "=== $C -> nexus ==="
+            docker exec "$C" sh -c 'wget -qO /dev/null -T 5 http://host.docker.internal:3000/ && echo "frontend :3000 OK" || echo "frontend :3000 FALLA"; wget -qO- -T 5 http://host.docker.internal:8080/actuator/health && echo || echo "backend :8080 FALLA"' || true
+          done
+          echo "=== /opt/nexus/caddy ==="
+          ls -la /opt/nexus/caddy /opt/nexus/caddy/sites 2>&1 | head -20
+          echo "=== nexus .env (solo claves CADDY) ==="
+          grep -E '^NEXUS_CADDY' /opt/nexus/.env 2>/dev/null | sed -E 's/=.*/=<set>/' || true
+          echo "=== nexus en el host ==="
+          curl -s -o /dev/null -w "frontend :3000 -> %{http_code}\n" --max-time 5 http://127.0.0.1:3000/ || true
+          curl -s --max-time 5 http://127.0.0.1:8080/actuator/health || true; echo
+          echo "=== puertos ==="
+          ss -ltnp | grep -E ':(80|443|3000|8080|18090) ' || true
+          echo "=== ufw ==="
+          ufw status | head -25 || true
+          REMOTE
